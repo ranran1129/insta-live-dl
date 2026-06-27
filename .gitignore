@@ -1,0 +1,7 @@
+# Downloaded segments and output
+[0-9]*/
+*.mp4
+*.m4v
+*.m4a
+__pycache__/
+*.pyc
