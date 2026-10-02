@@ -32,7 +32,7 @@ def read_tfdt(path):
     return get_decode_time(data)
 
 def parse_mpd(mpd_text, mpd_url):
-    """Extract BID, base CDN URL, end number, video/audio track paths from MPD."""
+    """Extract BID, base CDN URL, end number, best video/audio track paths from MPD."""
     # Broadcast ID
     bid_match = re.search(r"/(\d{15,})", mpd_url)
     bid = bid_match.group(1) if bid_match else None
@@ -44,35 +44,63 @@ def parse_mpd(mpd_text, mpd_url):
     base_match = re.search(r'(https://[^"]+?)/live-dash/', mpd_url)
     cdn_base = base_match.group(1) if base_match else None
 
+    # Parse all video Representations with width x height
+    # Pattern: id="dash-lp-xxx-v" ... width="W" ... height="H"
+    rep_pattern = re.compile(
+        r'id="(dash-lp-[^"]*-v)"[^>]*width="(\d+)"[^>]*height="(\d+)"'
+        r'|id="(dash-lp-[^"]*-v)"[^>]*height="(\d+)"[^>]*width="(\d+)"'
+    )
+    video_reps = {}  # track_id -> (width, height)
+    for m in rep_pattern.finditer(mpd_text):
+        if m.group(1):
+            video_reps[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+        else:
+            video_reps[m.group(4)] = (int(m.group(6)), int(m.group(5)))
+
+    # Pick video track with highest resolution (w * h)
+    best_video_id = None
+    best_pixels = 0
+    for track_id, (w, h) in video_reps.items():
+        pixels = w * h
+        if pixels > best_pixels:
+            best_pixels = pixels
+            best_video_id = track_id
+
     # FBPredictedMedia paths and end number
     pred_matches = re.findall(r'FBPredictedMedia="\.\./ID/([^"]+)\$Number\$([^"]*)"', mpd_text)
     end_matches = re.findall(r'FBPredictedMediaEndNumber="(\d+)"', mpd_text)
     end_number = max(int(x) for x in end_matches) if end_matches else None
 
-    # Pick best video and audio track
-    priority_v = ["pst-v", "hd2-v", "hd1-v", "hd-v", "md-v", "ld-v"]
     track_paths = {}
     for path, suffix in pred_matches:
-        for name in priority_v + ["hd-a"]:
-            if name in path:
-                track_paths[name] = path.strip("/")
+        path = path.strip("/")
+        for known in list(video_reps.keys()) + ["hd-a", "lp-hd-a"]:
+            if known in path:
+                track_paths[known] = path
 
-    video_path = next((track_paths[n] for n in priority_v if n in track_paths), None)
-    audio_path = track_paths.get("hd-a")
+    video_path = track_paths.get(best_video_id) if best_video_id else None
+    # Fallback: any video path if best not found in FBPredictedMedia
+    if not video_path and best_video_id:
+        video_path = f"{best_video_id}/{bid}_0"
+    audio_path = track_paths.get("hd-a") or track_paths.get("lp-hd-a")
 
     # Init URLs
     init_v_url = init_a_url = None
     init_matches = re.findall(r'initialization="\.\./([^"]+init[^"]+)"', mpd_text)
     for m in init_matches:
-        if any(x in m for x in priority_v) and not init_v_url:
+        if best_video_id and best_video_id in m and not init_v_url:
             init_v_url = f"{cdn_base}/live-dash/{m.split('?')[0]}"
         if "hd-a" in m and not init_a_url:
             init_a_url = f"{cdn_base}/live-dash/{m.split('?')[0]}"
+
+    best_res = f"{video_reps[best_video_id][0]}x{video_reps[best_video_id][1]}" if best_video_id and best_video_id in video_reps else "不明"
 
     return {
         "bid": bid,
         "cdn_base": cdn_base,
         "video_path": video_path,
+        "video_track_id": best_video_id,
+        "video_resolution": best_res,
         "audio_path": audio_path,
         "end_number": end_number,
         "init_v_url": init_v_url,
@@ -154,7 +182,6 @@ def download_segments(cdn_base, bid, subpath, ext, out_dir, end_number):
 
 def dedup_segs(directory, ext, bid):
     """Deduplicate segments by actual tfdt decode time (within 500ms = same segment)."""
-    prefix = f"{bid}_0-"
     entries = []
     for f in os.listdir(directory):
         if not f.endswith(ext) or f.startswith("init"):
@@ -174,7 +201,7 @@ def dedup_segs(directory, ext, bid):
         kept[t] = path
         prev = t
     if removed:
-        print(f"    重複除去: {removed}個削除")
+        print(f"    重複除去: {removed}件削除")
     return kept
 
 def combine(segs_dict, init_path, out_path):
@@ -208,7 +235,7 @@ def main():
 
     print(f"    Broadcast ID : {bid}")
     print(f"    CDN          : {cdn_base[:60]}...")
-    print(f"    映像トラック : {info['video_path']}")
+    print(f"    映像トラック : {info['video_track_id']} ({info['video_resolution']})")
     print(f"    音声トラック : {info['audio_path']}")
     print(f"    終端番号(参考): {info['end_number']}")
 
